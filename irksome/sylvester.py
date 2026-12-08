@@ -101,33 +101,6 @@ class _OrthonormalBasis:
         self.vectors.append(v)
         return coefficients, norm
 
-    def orthonormalize_and_extend(self, vecs: list, H: numpy.ndarray,
-                                  offset: int,
-                                  L: numpy.ndarray | None = None) -> None:
-        """Orthonormalize vectors against the basis, one at a time, and
-        append them.
-
-        The coefficients of ``vecs[j]`` in the basis, followed by the norm of
-        its orthogonal component, are stored in column ``offset + j`` of
-        ``H``.
-
-        :arg vecs: the vectors to append. They are not modified.
-        :arg H: the array that receives the coefficients.
-        :arg offset: the column of ``H`` that corresponds to ``vecs[0]``.
-        :arg L: if given, the entry ``(offset + j, offset + j)`` of ``L`` is
-            set to one for each ``j``. The extended Krylov method stores the
-            projection of M^{-1} K as H L^{-1}, and this records that the
-            appended vectors are images under the operator of the columns
-            that ``H`` describes.
-        """
-        for j, w in enumerate(vecs):
-            coefficients, norm = self.orthonormalize_and_append(w)
-            k = len(coefficients)
-            H[:k, offset + j] = coefficients
-            H[k, offset + j] = norm
-            if L is not None:
-                L[offset + j, offset + j] = 1
-
     def linear_combination(self, coefficients: numpy.ndarray,
                            result: PETSc.Vec) -> PETSc.Vec:
         """Compute a linear combination of the first basis vectors.
@@ -157,7 +130,8 @@ def _thin_svd(vecs: list) -> tuple:
     p = len(vecs)
     basis = _OrthonormalBasis()
     G = numpy.zeros((p, p))
-    basis.orthonormalize_and_extend(vecs, G, 0)
+    for j, w in enumerate(vecs):
+        G[:j, j], G[j, j] = basis.orthonormalize_and_append(w)
     U, sv, Wt = numpy.linalg.svd(G)
     return basis, U, sv, Wt
 
@@ -665,17 +639,41 @@ class SylvesterEKSP:
                 rhs_basis.linear_combination(U[:, j], self.op.K.createVecRight()))
         return nb
 
+    def _append_to_basis(self, vecs: list, H: numpy.ndarray, offset: int,
+                         L: numpy.ndarray) -> None:
+        """Orthonormalize vectors against the basis, one at a time, and
+        append them.
+
+        The coefficients of ``vecs[j]`` in the basis, followed by the norm of
+        its orthogonal component, are stored in column ``offset + j`` of
+        ``H``, and the entry ``(offset + j, offset + j)`` of ``L`` is set to
+        one. The projection of M^{-1} K is stored as H L^{-1}, and the ones
+        record that the appended vectors are images under the operator of
+        the columns that ``H`` describes.
+
+        :arg vecs: the vectors to append. They are not modified.
+        :arg H: the array that receives the coefficients.
+        :arg offset: the column of ``H`` that corresponds to ``vecs[0]``.
+        :arg L: the array that receives the ones.
+        """
+        for j, w in enumerate(vecs):
+            coefficients, norm = self.basis.orthonormalize_and_append(w)
+            k = len(coefficients)
+            H[:k, offset + j] = coefficients
+            H[k, offset + j] = norm
+            L[offset + j, offset + j] = 1
+
     def _extend_with_Kinv_M(self, nb: int, offset: int) -> None:
         """Append K^{-1} M times the last block of the basis to the basis."""
         images = self._apply_to_vecs(self._apply_Kinv_M, self._block_Kinv_M,
                                      self.basis[-nb:])
-        self.basis.orthonormalize_and_extend(images, self.L, offset, L=self.H)
+        self._append_to_basis(images, self.L, offset, self.H)
 
     def _extend_with_Minv_K(self, nb: int, offset: int) -> None:
         """Append M^{-1} K times the last block of the basis to the basis."""
         images = self._apply_to_vecs(self._apply_Minv_K, self._block_Minv_K,
                                      self.basis[-nb:])
-        self.basis.orthonormalize_and_extend(images, self.H, offset, L=self.L)
+        self._append_to_basis(images, self.H, offset, self.L)
 
     def _solve_projected(self, nb: int, nvec: int) -> numpy.ndarray:
         """Solve the projected equation T Y + Y S^T = c on the first basis
